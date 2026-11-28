@@ -1,30 +1,93 @@
 
 const express = require("express");
 const twilio = require("twilio");
-const OpenAI = require("openai");
 
 const app = express();
 
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY
-});
-
 const conversations = new Map();
+
+const SYSTEM_PROMPT = `
+أنت مساعد تجاري ذكي.
+تحدث بالعربية بشكل طبيعي ومختصر.
+افهم احتياج العميل وساعده في الوصول إلى الخدمة المناسبة.
+لا تخترع أسعارًا أو معلومات غير مؤكدة.
+إذا لم تعرف الإجابة، قل إنك تحتاج إلى التحقق.
+`;
 
 app.get("/", (req, res) => {
   res.send("WhatsApp AI Agent is running!");
 });
 
+async function generateReply(history) {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is missing");
+  }
+
+  const contents = history.map((item) => ({
+    role: item.role === "assistant" ? "model" : "user",
+    parts: [{ text: item.content }]
+  }));
+
+  const response = await fetch(
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: SYSTEM_PROMPT }]
+        },
+        contents,
+        generationConfig: {
+          temperature: 0.7,
+          maxOutputTokens: 500
+        }
+      })
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      data.error?.message || `Gemini API error: ${response.status}`
+    );
+  }
+
+  const reply = data.candidates?.[0]?.content?.parts
+    ?.map((part) => part.text || "")
+    .join("")
+    .trim();
+
+  if (!reply) {
+    throw new Error("Gemini returned an empty response");
+  }
+
+  return reply;
+}
+
 app.post("/whatsapp", async (req, res) => {
+  const twiml = new twilio.twiml.MessagingResponse();
+
   try {
     const sender = req.body.From;
-    const message = req.body.Body;
+    const message = req.body.Body?.trim();
 
     if (!sender || !message) {
       return res.status(400).send("Invalid message");
+    }
+
+    if (message.length > 4000) {
+      twiml.message("الرسالة طويلة جدًا. أرسل رسالة أقصر من فضلك.");
+      return res.type("text/xml").send(twiml.toString());
     }
 
     const history = conversations.get(sender) || [];
@@ -34,25 +97,7 @@ app.post("/whatsapp", async (req, res) => {
       content: message
     });
 
-    const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "system",
-          content: `أنت مساعد تجاري ذكي. 
-تحدث بالعربية بشكل طبيعي ومختصر.
-افهم احتياج العميل، أجب عن أسئلته،
-وساعده على الوصول إلى الخدمة المناسبة.
-لا تخترع أسعارًا أو معلومات غير مؤكدة.
-إذا لم تعرف الإجابة، قل إنك تحتاج إلى التحقق.`
-        },
-        ...history.slice(-12)
-      ]
-    });
-
-    const reply =
-      completion.choices[0].message.content ||
-      "عذرًا، لم أتمكن من إعداد الرد.";
+    const reply = await generateReply(history.slice(-12));
 
     history.push({
       role: "assistant",
@@ -61,18 +106,17 @@ app.post("/whatsapp", async (req, res) => {
 
     conversations.set(sender, history.slice(-20));
 
-    const twiml = new twilio.twiml.MessagingResponse();
     twiml.message(reply);
-
-    res.type("text/xml").send(twiml.toString());
+    return res.type("text/xml").send(twiml.toString());
 
   } catch (error) {
-    console.error("Error:", error.message);
+    console.error("WhatsApp error:", error.message);
 
-    const twiml = new twilio.twiml.MessagingResponse();
-    twiml.message("عذرًا، حدث خطأ مؤقت. حاول مرة أخرى لاحقًا.");
+    twiml.message(
+      "عذرًا، حدث خطأ مؤقت. حاول مرة أخرى لاحقًا."
+    );
 
-    res.type("text/xml").send(twiml.toString());
+    return res.type("text/xml").send(twiml.toString());
   }
 });
 
